@@ -982,6 +982,46 @@ defmodule HTTP1ProtocolTest do
       assert msg == "** (Bandit.HTTPError) Header too long"
     end
 
+    test "accepts an RFC 9964 ML-DSA DPoP-sized header by default", context do
+      client = SimpleHTTP1Client.tcp_client(context)
+
+      # An ML-DSA-87 DPoP proof carrying a 4096-byte nonce is approximately
+      # 16.5 kB. Keep this independent of a JOSE implementation while
+      # exercising the complete HTTP/1 header line at that measured size.
+      SimpleHTTP1Client.send(client, "GET", "/echo_components", [
+        "host: localhost",
+        "dpop: " <> String.duplicate("a", 16_489)
+      ])
+
+      assert {:ok, "200 OK", _headers, _body} = SimpleHTTP1Client.recv_reply(client)
+    end
+
+    @tag :capture_log
+    test "enforces the default 32,768-byte header-line boundary", context do
+      accepted = SimpleHTTP1Client.tcp_client(context)
+
+      SimpleHTTP1Client.send(accepted, "GET", "/echo_components", [
+        "host: localhost",
+        "foo: " <> String.duplicate("a", 32_768 - 7)
+      ])
+
+      assert {:ok, "200 OK", _headers, _body} = SimpleHTTP1Client.recv_reply(accepted)
+
+      rejected = SimpleHTTP1Client.tcp_client(context)
+
+      SimpleHTTP1Client.send(rejected, "GET", "/echo_components", [
+        "host: localhost",
+        "foo: " <> String.duplicate("a", 32_768 - 6)
+      ])
+
+      assert {:ok, "431 Request Header Fields Too Large", _headers, <<>>} =
+               SimpleHTTP1Client.recv_reply(rejected)
+
+      assert_receive {:log,
+                      %{level: :error, msg: {:string, "** (Bandit.HTTPError) Header too long"}}},
+                     500
+    end
+
     @tag :capture_log
     test "returns 431 for too many header lines", context do
       context =
