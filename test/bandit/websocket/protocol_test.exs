@@ -24,10 +24,22 @@ defmodule WebSocketProtocolTest do
         validate_utf8 -> [validate_utf8: validate_utf8 == "true"]
       end
 
+    shutdown_close =
+      case conn.query_params["shutdown_close"] do
+        nil ->
+          []
+
+        value ->
+          case String.split(value, ":", parts: 2) do
+            [code] -> [shutdown_close: String.to_integer(code)]
+            [code, body] -> [shutdown_close: {String.to_integer(code), body}]
+          end
+      end
+
     Plug.Conn.upgrade_adapter(
       conn,
       :websocket,
-      {websock, conn.params, [compress: compress] ++ timeout ++ validate_utf8}
+      {websock, conn.params, [compress: compress] ++ timeout ++ validate_utf8 ++ shutdown_close}
     )
   end
 
@@ -1418,6 +1430,91 @@ defmodule WebSocketProtocolTest do
 
       # Verify that the server didn't send any extraneous frames
       assert SimpleWebSocketClient.connection_closed_for_reading?(client)
+    end
+  end
+
+  describe "server shutdown" do
+    defmodule HandleShutdownStopWebSock do
+      use NoopWebSock
+
+      def handle_shutdown(state) do
+        {:stop, :normal, {1012, "restarting"}, {:text, "bye"}, state}
+      end
+
+      def terminate(reason, _state), do: WebSocketProtocolTest.send({:terminated, reason})
+    end
+
+    defmodule HandleShutdownPushWebSock do
+      use NoopWebSock
+
+      def handle_shutdown(state) do
+        {:push, {:text, "last"}, state}
+      end
+
+      def terminate(reason, _state), do: WebSocketProtocolTest.send({:terminated, reason})
+    end
+
+    test "sends 1000 by default on server shutdown", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, TerminateWebSock)
+
+      assert :ok = Supervisor.stop(context.server_pid)
+      assert_receive :shutdown, 500
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1000::16>>}
+    end
+
+    test "respects server-wide websocket_options shutdown_close", context do
+      context =
+        http_server(context, websocket_options: [shutdown_close: {1012, "server_restarting"}])
+
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, TerminateWebSock)
+
+      assert :ok = Supervisor.stop(context[:server_pid])
+      assert_receive :shutdown, 500
+
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) ==
+               {:ok, <<1012::16, "server_restarting">>}
+    end
+
+    test "respects per-connection shutdown_close option", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+
+      SimpleWebSocketClient.http1_handshake(client, TerminateWebSock,
+        shutdown_close: "1001:going_away"
+      )
+
+      assert :ok = Supervisor.stop(context.server_pid)
+      assert_receive :shutdown, 500
+
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) ==
+               {:ok, <<1001::16, "going_away">>}
+    end
+
+    test "invokes optional handle_shutdown/1 callback to flush frames and set close detail",
+         context do
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, HandleShutdownStopWebSock)
+
+      assert :ok = Supervisor.stop(context.server_pid)
+      assert_receive {:terminated, :normal}, 500
+      assert SimpleWebSocketClient.recv_text_frame(client) == {:ok, "bye"}
+
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) ==
+               {:ok, <<1012::16, "restarting">>}
+    end
+
+    test "flushes messages from handle_shutdown/1 and falls back to shutdown_close", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+
+      SimpleWebSocketClient.http1_handshake(client, HandleShutdownPushWebSock,
+        shutdown_close: "1012"
+      )
+
+      assert :ok = Supervisor.stop(context.server_pid)
+      assert_receive {:terminated, :shutdown}, 500
+      assert SimpleWebSocketClient.recv_text_frame(client) == {:ok, "last"}
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1012::16>>}
     end
   end
 end

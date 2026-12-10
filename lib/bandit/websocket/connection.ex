@@ -307,7 +307,27 @@ defmodule Bandit.WebSocket.Connection do
   def handle_close(socket, connection), do: do_error(1006, :closed, socket, connection)
 
   # Some uncertainty if this should be 1000 or 1001 @ https://github.com/mtrudel/bandit/issues/89
-  def handle_shutdown(socket, connection), do: do_stop(1000, :shutdown, socket, connection)
+  # Defaults to 1000 for backwards compatibility; callers may set `shutdown_close` or implement
+  # `c:WebSock.handle_shutdown/1`.
+  def handle_shutdown(socket, %{state: :open} = connection) do
+    shutdown_close = Keyword.get(connection.opts, :shutdown_close, 1000)
+
+    if function_exported?(connection.websock, :handle_shutdown, 1) do
+      connection.websock.handle_shutdown(connection.websock_state)
+      |> handle_continuation(socket, connection)
+      |> case do
+        {:continue, %{state: :open} = connection} ->
+          do_stop(shutdown_close, :shutdown, socket, connection)
+
+        other ->
+          other
+      end
+    else
+      do_stop(shutdown_close, :shutdown, socket, connection)
+    end
+  end
+
+  def handle_shutdown(_socket, connection), do: {:continue, connection}
 
   def handle_error({:deserializing, :max_frame_size_exceeded = reason}, socket, connection),
     do: do_error(1009, reason, socket, connection)

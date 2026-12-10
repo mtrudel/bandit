@@ -244,6 +244,11 @@ defmodule Bandit do
     `:verbose` will log a single-line summary (WebSocket protocol errors carry no stack
     trace, so both values behave identically). The value of `false` will disable protocol error
     logging entirely. Defaults to `:short`
+  * `shutdown_close`: The `t:WebSock.close_detail/0` (such as `1001`, `1012`, or
+    `{1012, "server_restarting"}`) to send in the close frame when the server shuts down while a
+    WebSocket connection is still open (unless the `WebSock` module handles shutdown via
+    `c:WebSock.handle_shutdown/1`). Can also be overridden per connection via
+    `WebSockAdapter.upgrade/4`. Defaults to `1000`
   """
   @type websocket_options :: [
           {:enabled, boolean()}
@@ -254,6 +259,7 @@ defmodule Bandit do
           | {:deflate_options, deflate_options()}
           | {:max_inflate_ratio, pos_integer()}
           | {:log_protocol_errors, :short | :verbose | false}
+          | {:shutdown_close, WebSock.close_detail()}
         ]
 
   @typedoc """
@@ -290,7 +296,7 @@ defmodule Bandit do
   @http_keys ~w(compress response_encodings compress_threshold incompressible_content_types compress_chunked deflate_options zstd_options log_exceptions_with_status_codes log_protocol_errors log_client_closures)a
   @http_1_keys ~w(enabled max_request_line_length max_header_length max_header_count max_requests clear_process_dict gc_every_n_keepalive_requests log_unknown_messages)a
   @http_2_keys ~w(enabled max_header_block_size max_requests max_reset_stream_rate sendfile_chunk_size default_local_settings)a
-  @websocket_keys ~w(enabled max_frame_size max_fragmented_message_size validate_text_frames compress deflate_options max_inflate_ratio primitive_ops_module log_protocol_errors)a
+  @websocket_keys ~w(enabled max_frame_size max_fragmented_message_size validate_text_frames compress deflate_options max_inflate_ratio primitive_ops_module log_protocol_errors shutdown_close)a
   @thousand_island_keys ThousandIsland.ServerConfig.__struct__()
                         |> Map.from_struct()
                         |> Map.keys()
