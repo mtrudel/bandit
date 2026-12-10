@@ -245,7 +245,7 @@ defmodule Bandit.HTTP1.Socket do
     # that ends trailer lines only at CRLF reads a different end of body than one that also ends
     # them at a bare LF, which lets a client smuggle a request (see GHSA-w5wc-g2hc-g7m2)
     defp do_read_headers!(%@for{} = socket, line_ending \\ :lf) do
-      packet_size = Keyword.get(socket.opts.http_1, :max_header_length, 10_000)
+      packet_size = Keyword.get(socket.opts.http_1, :max_header_length, 32_768)
       max_header_count = Keyword.get(socket.opts.http_1, :max_header_count, 50)
       do_read_headers!(socket, line_ending, packet_size, max_header_count, [], 0)
     end

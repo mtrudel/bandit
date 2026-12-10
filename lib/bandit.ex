@@ -164,7 +164,8 @@ defmodule Bandit do
   * `max_request_line_length`: The maximum permitted length of the request line
     (expressed as the number of bytes on the wire) in an HTTP/1.1 request. Defaults to 10_000 bytes
   * `max_header_length`: The maximum permitted length of any single header (combined
-    key & value, expressed as the number of bytes on the wire) in an HTTP/1.1 request. Defaults to 10_000 bytes
+    key & value, expressed as the number of bytes on the wire) in an HTTP/1.1 request. Defaults to 32_768 bytes,
+    which accommodates RFC 9449 DPoP proofs signed with RFC 9964 ML-DSA keys
   * `max_header_count`: The maximum permitted number of headers in an HTTP/1.1 request.
     Defaults to 50 headers
   * `max_requests`: The maximum number of requests to serve in a single
