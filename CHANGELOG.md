@@ -1,3 +1,26 @@
+## 1.16.0 (11 Dec 2026)
+
+### Enhancements
+
+* Add a `shutdown_close` WebSocket option to set the close code (and reason) that Bandit sends
+  when the server shuts down while a WebSocket connection is open. Also call the optional
+  `c:WebSock.handle_shutdown/1` callback when the `WebSock` module implements it. The default is
+  still 1000 (#766, thanks @chrismccord!)
+* Send the values of the `age`, `content-length`, `etag`, `location`, `set-cookie` and
+  `x-request-id` HTTP/2 response headers as literals that are not added to the HPACK table. Before,
+  these one-off values filled the table and increased the memory use of the connection process
+  (#757, thanks @mpettibone!)
+* Let gzip responses use `deflate_options` (all options except `window_bits`), as deflate
+  responses do (#758, thanks @mpettibone!)
+
+### Changes
+
+* Compress gzip and deflate responses at zlib level 4 by default, instead of level 6. Bodies are a
+  few percent larger, for approximately 30% less CPU. Set `deflate_options: [level: 6]` to get the
+  previous output (#758, thanks @mpettibone!)
+* Increase the default HTTP/1 `max_header_length` from 10_000 to 32_768 bytes, so that RFC 9449
+  DPoP proofs signed with ML-DSA keys are accepted (#764, thanks @neilberkman!)
+
 ## 1.15.0 (16 Nov 2026)
 
 ### Enhancements
