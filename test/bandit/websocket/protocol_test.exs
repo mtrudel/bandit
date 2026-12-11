@@ -1425,4 +1425,73 @@ defmodule WebSocketProtocolTest do
       assert SimpleWebSocketClient.connection_closed_for_reading?(client)
     end
   end
+
+  describe "server shutdown" do
+    defmodule HandleShutdownStopWebSock do
+      use NoopWebSock
+
+      def handle_shutdown(state) do
+        {:stop, :normal, {1012, "restarting"}, {:text, "bye"}, state}
+      end
+
+      def terminate(reason, _state), do: WebSocketProtocolTest.send({:terminated, reason})
+    end
+
+    defmodule HandleShutdownPushWebSock do
+      use NoopWebSock
+
+      def handle_shutdown(state) do
+        {:push, {:text, "last"}, state}
+      end
+
+      def terminate(reason, _state), do: WebSocketProtocolTest.send({:terminated, reason})
+    end
+
+    test "sends 1000 by default on server shutdown", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, TerminateWebSock)
+
+      assert :ok = Supervisor.stop(context.server_pid)
+      assert_receive :shutdown, 500
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1000::16>>}
+    end
+
+    test "respects server-wide websocket_options shutdown_close", context do
+      context =
+        http_server(context, websocket_options: [shutdown_close: {1012, "server_restarting"}])
+
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, TerminateWebSock)
+
+      assert :ok = Supervisor.stop(context[:server_pid])
+      assert_receive :shutdown, 500
+
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) ==
+               {:ok, <<1012::16, "server_restarting">>}
+    end
+
+    test "invokes optional handle_shutdown/1 callback to flush frames and set close detail",
+         context do
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, HandleShutdownStopWebSock)
+
+      assert :ok = Supervisor.stop(context.server_pid)
+      assert_receive {:terminated, :normal}, 500
+      assert SimpleWebSocketClient.recv_text_frame(client) == {:ok, "bye"}
+
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) ==
+               {:ok, <<1012::16, "restarting">>}
+    end
+
+    test "flushes messages from handle_shutdown/1 and falls back to shutdown_close", context do
+      context = http_server(context, websocket_options: [shutdown_close: 1012])
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, HandleShutdownPushWebSock)
+
+      assert :ok = Supervisor.stop(context[:server_pid])
+      assert_receive {:terminated, :shutdown}, 500
+      assert SimpleWebSocketClient.recv_text_frame(client) == {:ok, "last"}
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1012::16>>}
+    end
+  end
 end
