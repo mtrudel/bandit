@@ -26,7 +26,8 @@ defmodule Bandit.WebSocket.Handler do
           Keyword.put(connection_opts, :validate_text_frames, validate)
       end
 
-    connection_opts = Keyword.merge(state.opts.websocket, connection_opts)
+    connection_opts =
+      Keyword.merge(state.opts.websocket, Keyword.delete(connection_opts, :shutdown_close))
 
     primitive_ops_module =
       Keyword.get(state.opts.websocket, :primitive_ops_module, Bandit.PrimitiveOps.WebSocket)

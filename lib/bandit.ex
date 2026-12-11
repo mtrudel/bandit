@@ -247,8 +247,7 @@ defmodule Bandit do
   * `shutdown_close`: The `t:WebSock.close_detail/0` (such as `1001`, `1012`, or
     `{1012, "server_restarting"}`) to send in the close frame when the server shuts down while a
     WebSocket connection is still open (unless the `WebSock` module handles shutdown via
-    `c:WebSock.handle_shutdown/1`). Can also be overridden per connection via
-    `WebSockAdapter.upgrade/4`. Defaults to `1000`
+    `c:WebSock.handle_shutdown/1`). Defaults to `1000`
   """
   @type websocket_options :: [
           {:enabled, boolean()}
