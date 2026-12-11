@@ -18,3 +18,9 @@ github:
     # back on once a protection rule is in place.
     branchMustBeProtected:
       enabled: false
+
+    # Off for now: tag protection is a repository ruleset only an admin
+    # can change, nothing in the tree can fix it. Worth turning back on
+    # once a ruleset covers all tags.
+    tagMustBeProtected:
+      enabled: false
