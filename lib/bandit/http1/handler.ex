@@ -27,9 +27,17 @@ defmodule Bandit.HTTP1.Handler do
            state.conn_data,
            state.opts
          ) do
-      {:ok, transport} -> maybe_keepalive(transport, state)
-      {:error, _reason} -> {:close, state}
-      {:upgrade, _transport, :websocket, opts} -> do_websocket_upgrade(opts, state)
+      {:ok, transport} ->
+        maybe_keepalive(transport, state)
+
+      {:error, _reason} ->
+        {:close, state}
+
+      {:upgrade, _transport, :websocket, opts} ->
+        do_websocket_upgrade(opts, state)
+
+      {:upgrade, transport, :raw, {handler_module, handler_opts}} ->
+        do_raw_upgrade(transport, handler_module, handler_opts, state)
     end
   end
 
@@ -82,6 +90,26 @@ defmodule Bandit.HTTP1.Handler do
   defp do_websocket_upgrade(upgrade_opts, state) do
     :erlang.garbage_collect()
     {:switch, Bandit.WebSocket.Handler, Map.put(state, :upgrade_opts, upgrade_opts)}
+  end
+
+  # Hand the connection off to a caller-supplied ThousandIsland.Handler, via Bandit.Raw.Handler,
+  # which carries the caller's handler and its options within Bandit's handler state, as a
+  # WebSocket upgrade does. The options are the ones the plug passed to upgrade_adapter/3. Any
+  # bytes that were already read past the end of the request are delivered to the new handler
+  # before anything read from the socket afterwards, so that pipelined data is neither lost nor
+  # reordered. Keepalive processing does not run: the connection is no longer an HTTP connection
+  defp do_raw_upgrade(transport, handler_module, handler_opts, state) do
+    # Sent notifications belong to the completed request, not the upgraded connection
+    discard_sent_notifications()
+    :erlang.garbage_collect()
+
+    state = Map.put(state, :upgrade_opts, {handler_module, handler_opts})
+
+    if Bandit.SocketHelpers.iodata_empty?(transport.buffer) do
+      {:switch, Bandit.Raw.Handler, state}
+    else
+      {:switch, Bandit.Raw.Handler, IO.iodata_to_binary(transport.buffer), state}
+    end
   end
 
   def handle_info({:plug_conn, :sent}, {socket, state}), do: {:noreply, {socket, state}}
