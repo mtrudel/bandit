@@ -125,12 +125,23 @@ defmodule Bandit.WebSocket.PerMessageDeflate do
 
   # Note that we pass back the context to the caller even though it is unmodified locally
 
-  def inflate(data, %__MODULE__{} = context) do
+  def inflate(data, context, max_inflate_size \\ 0)
+
+  def inflate(data, %__MODULE__{} = context, max_inflate_size) do
+    ratio_budget = byte_size(data) * context.max_inflate_ratio
+
+    size_budget =
+      case max_inflate_size do
+        limit when is_integer(limit) and limit > 0 -> limit
+        _ -> :infinity
+      end
+
     safe_inflate(
       context.inflate_context,
       :zlib.safeInflate(context.inflate_context, <<data::binary, 0x00, 0x00, 0xFF, 0xFF>>),
       [],
-      byte_size(data) * context.max_inflate_ratio
+      ratio_budget,
+      size_budget
     )
     |> case do
       {:ok, inflated_iodata, inflate_context} ->
@@ -144,26 +155,63 @@ defmodule Bandit.WebSocket.PerMessageDeflate do
     e -> {:error, "Error encountered #{inspect(e)}"}
   end
 
-  def inflate(_data, nil), do: {:error, :no_compress}
+  def inflate(_data, nil, _max_inflate_size), do: {:error, :no_compress}
 
-  defp safe_inflate(inflate_context, {:continue, deflated}, buffer, bytes_remaining)
-       when bytes_remaining > 0 do
-    safe_inflate(
-      inflate_context,
-      :zlib.safeInflate(inflate_context, <<>>),
-      [buffer | deflated],
-      bytes_remaining - IO.iodata_length(deflated)
-    )
+  defp safe_inflate(
+         inflate_context,
+         {:continue, deflated},
+         buffer,
+         ratio_remaining,
+         size_remaining
+       )
+       when ratio_remaining > 0 do
+    chunk_size = IO.iodata_length(deflated)
+
+    case subtract_size(size_remaining, chunk_size) do
+      {:ok, next_size_remaining} ->
+        safe_inflate(
+          inflate_context,
+          :zlib.safeInflate(inflate_context, <<>>),
+          [buffer | deflated],
+          ratio_remaining - chunk_size,
+          next_size_remaining
+        )
+
+      :exceeded ->
+        {:error, :too_much_inflation}
+    end
   end
 
-  defp safe_inflate(_inflate_context, {:continue, _deflated}, _buffer, bytes_remaining)
-       when bytes_remaining <= 0 do
+  defp safe_inflate(
+         _inflate_context,
+         {:continue, _deflated},
+         _buffer,
+         ratio_remaining,
+         _size_remaining
+       )
+       when ratio_remaining <= 0 do
     {:error, :too_much_inflation}
   end
 
-  defp safe_inflate(inflate_context, {:finished, deflated}, buffer, _bytes_remaining) do
-    {:ok, [buffer | deflated], inflate_context}
+  defp safe_inflate(
+         inflate_context,
+         {:finished, deflated},
+         buffer,
+         _ratio_remaining,
+         size_remaining
+       ) do
+    case subtract_size(size_remaining, IO.iodata_length(deflated)) do
+      {:ok, _remaining} -> {:ok, [buffer | deflated], inflate_context}
+      :exceeded -> {:error, :too_much_inflation}
+    end
   end
+
+  defp subtract_size(:infinity, _chunk_size), do: {:ok, :infinity}
+
+  defp subtract_size(remaining, chunk_size) when remaining - chunk_size >= 0,
+    do: {:ok, remaining - chunk_size}
+
+  defp subtract_size(_remaining, _chunk_size), do: :exceeded
 
   def deflate(data, %__MODULE__{} = context) do
     deflated_data =

@@ -484,7 +484,14 @@ defmodule Bandit.WebSocket.Connection do
   end
 
   defp do_inflate(frame, socket, connection) do
-    case PerMessageDeflate.inflate(frame.data, connection.compress) do
+    max_inflate_size =
+      Keyword.get(
+        connection.opts,
+        :max_inflate_size,
+        Keyword.get(connection.opts, :max_frame_size, 8_000_000)
+      )
+
+    case PerMessageDeflate.inflate(frame.data, connection.compress, max_inflate_size) do
       {:ok, data, compress} ->
         frame = %{frame | data: data, compressed: false}
         connection = %{connection | compress: compress}

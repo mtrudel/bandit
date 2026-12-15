@@ -242,6 +242,11 @@ defmodule Bandit do
   * `max_inflate_ratio`: The maximum allowable ratio to allow decompression of received WebSocket
     messages. Intended to prevent 'inflate bomb' attacks where a tiny deflated messages inflates to
     a massive one. Defaults to `25` representing a 25:1 allowable inflation ratio.
+  * `max_inflate_size`: The maximum allowable size (in bytes) of a decompressed WebSocket message.
+    Intended to prevent 'inflate bomb' attacks alongside `max_inflate_ratio` when large frames are
+    permitted. Upgrade requests can override this value on a per-upgrade basis in `connection_opts`.
+    Use a value of 0 for no limit (relying on `max_inflate_ratio` alone). Defaults to the effective
+    `max_frame_size` (`8_000_000` by default).
   * `log_protocol_errors`: How to log protocol errors such as malformed frames. `:short` and
     `:verbose` will log a single-line summary (WebSocket protocol errors carry no stack
     trace, so both values behave identically). The value of `false` will disable protocol error
@@ -259,6 +264,7 @@ defmodule Bandit do
           | {:compress, boolean()}
           | {:deflate_options, deflate_options()}
           | {:max_inflate_ratio, pos_integer()}
+          | {:max_inflate_size, non_neg_integer()}
           | {:log_protocol_errors, :short | :verbose | false}
           | {:shutdown_close, WebSock.close_detail()}
         ]
@@ -297,7 +303,7 @@ defmodule Bandit do
   @http_keys ~w(compress response_encodings compress_threshold incompressible_content_types compress_chunked deflate_options zstd_options log_exceptions_with_status_codes log_protocol_errors log_client_closures)a
   @http_1_keys ~w(enabled max_request_line_length max_header_length max_header_count max_requests clear_process_dict gc_every_n_keepalive_requests log_unknown_messages)a
   @http_2_keys ~w(enabled max_header_block_size max_requests max_reset_stream_rate sendfile_chunk_size default_local_settings)a
-  @websocket_keys ~w(enabled max_frame_size max_fragmented_message_size validate_text_frames compress deflate_options max_inflate_ratio primitive_ops_module log_protocol_errors shutdown_close)a
+  @websocket_keys ~w(enabled max_frame_size max_fragmented_message_size validate_text_frames compress deflate_options max_inflate_ratio max_inflate_size primitive_ops_module log_protocol_errors shutdown_close)a
   @thousand_island_keys ThousandIsland.ServerConfig.__struct__()
                         |> Map.from_struct()
                         |> Map.keys()

@@ -569,6 +569,85 @@ defmodule WebSocketProtocolTest do
       refute output =~ ~s[** (stop) "Received compressed frame inflating too much"]
     end
 
+    test "respects max_inflate_size and defaults it to max_frame_size", context do
+      # ~10:1 compression, ~144 KiB inflated (~14 KiB on the wire)
+      block = for i <- 1..6_000, into: <<>>, do: <<i::32>>
+      inflated_payload = :binary.copy(block, 6)
+
+      zstream = :zlib.open()
+      :ok = :zlib.deflateInit(zstream, :default, :deflated, -15, 8, :default)
+      deflated = zstream |> :zlib.deflate(inflated_payload, :sync) |> IO.iodata_to_binary()
+      :zlib.close(zstream)
+      payload_size = byte_size(deflated) - 4
+      <<payload::binary-size(^payload_size), 0x00, 0x00, 0xFF, 0xFF>> = deflated
+
+      # Wire frame fits easily inside max_frame_size: 50_000 and ratio is well within
+      # max_inflate_ratio: 100, but inflated size (~144 KiB) exceeds the default max_inflate_size
+      output =
+        capture_log(fn ->
+          context =
+            http_server(context,
+              websocket_options: [max_frame_size: 50_000, max_inflate_ratio: 100]
+            )
+
+          client = SimpleWebSocketClient.tcp_client(context)
+          SimpleWebSocketClient.http1_handshake(client, TerminateWebSock, [], true)
+          SimpleWebSocketClient.send_binary_frame(client, payload, 0xC)
+
+          assert_receive {:error, "Received compressed frame inflating too much"}, 500
+          assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1009::16>>}
+          assert SimpleWebSocketClient.connection_closed_for_reading?(client)
+          Process.sleep(500)
+        end)
+
+      assert output =~ "Received compressed frame inflating too much"
+
+      # Explicitly raising max_inflate_size (or setting 0) allows the same frame
+      for max_inflate_size <- [200_000, 0] do
+        context =
+          http_server(context,
+            websocket_options: [
+              max_frame_size: 50_000,
+              max_inflate_ratio: 100,
+              max_inflate_size: max_inflate_size
+            ]
+          )
+
+        client = SimpleWebSocketClient.tcp_client(context)
+        SimpleWebSocketClient.http1_handshake(client, EchoWebSock, [], true)
+        SimpleWebSocketClient.send_binary_frame(client, payload, 0xC)
+        assert {:ok, _echoed_payload} = SimpleWebSocketClient.recv_deflated_binary_frame(client)
+      end
+
+      # Single-chunk finished inflation exceeding max_inflate_size is also refused
+      small_inflated = String.duplicate("a", 500)
+      zstream = :zlib.open()
+      :ok = :zlib.deflateInit(zstream, :default, :deflated, -15, 8, :default)
+      small_deflated = zstream |> :zlib.deflate(small_inflated, :sync) |> IO.iodata_to_binary()
+      :zlib.close(zstream)
+      small_size = byte_size(small_deflated) - 4
+      <<small_payload::binary-size(^small_size), 0x00, 0x00, 0xFF, 0xFF>> = small_deflated
+
+      output =
+        capture_log(fn ->
+          context =
+            http_server(context,
+              websocket_options: [max_inflate_ratio: 1_000, max_inflate_size: 200]
+            )
+
+          client = SimpleWebSocketClient.tcp_client(context)
+          SimpleWebSocketClient.http1_handshake(client, TerminateWebSock, [], true)
+          SimpleWebSocketClient.send_binary_frame(client, small_payload, 0xC)
+
+          assert_receive {:error, "Received compressed frame inflating too much"}, 500
+          assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1009::16>>}
+          assert SimpleWebSocketClient.connection_closed_for_reading?(client)
+          Process.sleep(500)
+        end)
+
+      assert output =~ "Received compressed frame inflating too much"
+    end
+
     test "respects deflate_options when deflating frames", context do
       context = http_server(context, websocket_options: [deflate_options: [level: 0]])
       client = SimpleWebSocketClient.tcp_client(context)
