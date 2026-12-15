@@ -22,7 +22,7 @@ defmodule Bandit.Pipeline do
           map()
         ) ::
           {:ok, Bandit.HTTPTransport.t()}
-          | {:upgrade, Bandit.HTTPTransport.t(), :websocket, tuple()}
+          | {:upgrade, Bandit.HTTPTransport.t(), :websocket | :raw, term()}
           | {:error, term()}
   def run(transport, plug, connection_span, conn_data, opts) do
     measurements = %{monotonic_time: Bandit.Telemetry.monotonic_time()}
@@ -179,7 +179,9 @@ defmodule Bandit.Pipeline do
   end
 
   @spec maybe_upgrade!(Plug.Conn.t()) ::
-          {:no_upgrade, Plug.Conn.t()} | {:upgrade, Plug.Conn.t(), :websocket, tuple()}
+          {:no_upgrade, Plug.Conn.t()}
+          | {:upgrade, Plug.Conn.t(), :websocket, tuple()}
+          | {:upgrade, Plug.Conn.t(), :raw, {module(), term()}}
   defp maybe_upgrade!(
          %Plug.Conn{
            state: :upgraded,
@@ -202,7 +204,46 @@ defmodule Bandit.Pipeline do
     end
   end
 
+  defp maybe_upgrade!(
+         %Plug.Conn{
+           state: :upgraded,
+           adapter: {adapter_mod, %{upgrade: {:raw, {handler_module, handler_opts}}} = adapter}
+         } = conn
+       ) do
+    # Whatever part of the request body the plug didn't read must be discarded before the 101:
+    # after it, the connection is a raw byte stream, and only bytes past the end of the body may
+    # reach the handler. Unlike the ordinary path's ensure_completed/1, this drains regardless of
+    # keepalive, since an upgraded connection stays open even when the request would not have
+    # kept it alive
+    transport = drain_raw_upgrade_body!(adapter.transport)
+    conn = %{conn | adapter: {adapter_mod, %{adapter | transport: transport}}}
+
+    # We can safely unset the state, since we match on :upgraded above. The 101 carries whatever
+    # response headers the plug set on the conn (the plug owns the upgrade and connection headers,
+    # and any protocol-specific ones), and has no body: the connection becomes a raw byte stream
+    # at this point
+    conn = Plug.Conn.inform(%{conn | state: :unset}, 101, conn.resp_headers)
+    {:upgrade, conn, :raw, {handler_module, handler_opts}}
+  end
+
+  defp maybe_upgrade!(%Plug.Conn{state: :upgraded, adapter: {_, %{upgrade: {:raw, _}}}}) do
+    request_error!("Raw upgrades require a {handler_module, handler_opts} tuple of arguments")
+  end
+
   defp maybe_upgrade!(conn), do: {:no_upgrade, conn}
+
+  # Reads and discards whatever remains of the request body, with the same budget and error as the
+  # ordinary path's ensure_completed/1; the keepalive short-circuit of that function is deliberately
+  # absent, since an upgraded connection is not closed after the response
+  defp drain_raw_upgrade_body!(transport) do
+    case Bandit.HTTPTransport.read_data(transport, []) do
+      {:ok, _data, transport} ->
+        transport
+
+      {:more, _data, _transport} ->
+        request_error!("Unable to read remaining data in request body")
+    end
+  end
 
   @spec commit_response!(Plug.Conn.t()) :: Plug.Conn.t() | no_return()
   defp commit_response!(conn) do

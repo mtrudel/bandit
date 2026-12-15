@@ -877,7 +877,13 @@ defmodule Bandit.HTTP1.Socket do
         end
     end
 
-    def supported_upgrade?(%@for{} = _socket, protocol), do: protocol == :websocket
+    # Raw upgrades hand the connection off to a caller-supplied handler as a raw byte stream.
+    # They are HTTP/1.1 only: the 101 response travels the same path as an informational
+    # response, which HTTP/1.0 does not support. WebSocket upgrades are accepted on any version
+    # here; their version requirements are enforced by Bandit.WebSocket.UpgradeValidation
+    def supported_upgrade?(%@for{version: :"HTTP/1.1"} = _socket, :raw), do: true
+    def supported_upgrade?(%@for{} = _socket, :websocket), do: true
+    def supported_upgrade?(_socket, _protocol), do: false
 
     def send_on_error(%@for{}, %Bandit.TransportError{}), do: :ok
 

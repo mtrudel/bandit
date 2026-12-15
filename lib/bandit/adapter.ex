@@ -28,7 +28,10 @@ defmodule Bandit.Adapter do
           status: Plug.Conn.status() | nil,
           content_encodings: [String.t()],
           compression_context: Bandit.Compression.t() | nil,
-          upgrade: nil | {:websocket, opts :: keyword(), websocket_opts :: keyword()},
+          upgrade:
+            nil
+            | {:websocket, opts :: keyword(), websocket_opts :: keyword()}
+            | {:raw, opts :: term()},
           expect_continue: boolean(),
           metrics: %{},
           opts: %{
@@ -338,6 +341,16 @@ defmodule Bandit.Adapter do
   defp send_resp_body?(%{status: 204}), do: false
   defp send_resp_body?(%{status: 304}), do: false
   defp send_resp_body?(_adapter), do: true
+
+  # A raw upgrade hands the connection off to a caller-supplied ThousandIsland.Handler once the
+  # 101 response has been sent. It is available on any transport that supports it, and does not
+  # depend on the websocket options
+  @impl Plug.Conn.Adapter
+  def upgrade(%__MODULE__{} = adapter, :raw, opts) do
+    if Bandit.HTTPTransport.supported_upgrade?(adapter.transport, :raw),
+      do: {:ok, %{adapter | upgrade: {:raw, opts}}},
+      else: {:error, :not_supported}
+  end
 
   @impl Plug.Conn.Adapter
   def upgrade(%__MODULE__{} = adapter, protocol, opts) do

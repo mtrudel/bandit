@@ -182,6 +182,83 @@ provides a generic abstraction for WebSockets (very similar to how Plug is
 a generic abstraction on top of HTTP). Bandit fully supports all aspects of
 these libraries.
 
+## Raw Protocol Upgrades
+
+Some protocols use the HTTP/1.1 `Connection: Upgrade` / `101 Switching Protocols`
+mechanism to turn a request into a raw byte stream that is not a WebSocket; the
+SFTP and NBD endpoints of Incus, and the attach and exec hijacks of Docker's API,
+are examples. Bandit supports these upgrades via `Plug.Conn.upgrade_adapter/3`:
+
+```elixir
+defmodule MyApp.MyPlug do
+  # ...
+
+  def call(conn, _opts) do
+    case conn.path_info do
+      ["tunnel"] ->
+        case Plug.Conn.get_req_header(conn, "upgrade") do
+          [protocol] ->
+            conn
+            |> put_resp_header("upgrade", protocol)
+            |> put_resp_header("connection", "Upgrade")
+            |> Plug.Conn.upgrade_adapter(:raw, {MyApp.TunnelHandler, protocol: protocol})
+
+          _ ->
+            Plug.Conn.send_resp(conn, 400, "Bad Request")
+        end
+
+      _other ->
+        # ...
+    end
+  end
+end
+```
+
+Bandit answers the request with a `101 Switching Protocols` response carrying the
+response headers set on the conn (the plug owns the `upgrade`, `connection` and
+any protocol-specific headers, and no body is sent), and then switches the
+connection to `MyApp.TunnelHandler`, which is an ordinary
+[ThousandIsland.Handler](https://thousand-island.hexdocs.pm/ThousandIsland.Handler.html)
+module:
+
+```elixir
+defmodule MyApp.TunnelHandler do
+  use ThousandIsland.Handler
+
+  @impl ThousandIsland.Handler
+  def handle_connection(socket, opts) do
+    # The handler is initialized with the options passed to upgrade_adapter/3
+    {:continue, opts}
+  end
+
+  @impl ThousandIsland.Handler
+  def handle_data(data, socket, state) do
+    # The connection is a raw byte stream from here on; send and receive as the
+    # protocol requires
+    ThousandIsland.Socket.send(socket, data)
+    {:continue, state}
+  end
+end
+```
+
+Any bytes the client sent alongside the upgrade request itself are delivered to
+the handler's `handle_data/3` before anything read later from the socket, so that
+pipelined data is neither lost nor reordered; any part of the request body that the
+plug did not read is discarded first, so the handler sees only bytes from after the
+end of the body. The connection is no longer treated as HTTP after the upgrade: no
+further requests are read from it, and keep-alive processing does not run.
+
+The connection keeps its ThousandIsland read timeout after the upgrade — 60 seconds
+by default — so an idle raw connection is closed unless the handler returns a timeout
+of its own. A handler does so with the `{:continue, state, timeout}` return value,
+as any ThousandIsland.Handler may; `:infinity` keeps an idle connection open
+indefinitely.
+
+Raw upgrades are an HTTP/1.1-only mechanism; on HTTP/2 (and HTTP/1.0) connections,
+`Plug.Conn.upgrade_adapter/3` reports the upgrade as unsupported, in the same way
+it does for an upgrade to a WebSocket when WebSocket support is disabled. Raw
+upgrades are not affected by the `websocket_options` configuration.
+
 ## Receiving messages in your Plug process: A word of warning
 
 The Plug specification is concerned only with the shape of the `c:Plug.init/1`
