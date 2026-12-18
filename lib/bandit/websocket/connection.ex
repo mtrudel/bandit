@@ -295,13 +295,13 @@ defmodule Bandit.WebSocket.Connection do
   end
 
   defp do_send_metrics(metrics, connection) do
-    metrics =
-      metrics
-      |> Enum.reduce(connection.metrics, fn {key, value}, metrics ->
-        Map.update(metrics, key, value, &(&1 + value))
-      end)
+    %{connection | metrics: add_metrics(metrics, connection.metrics)}
+  end
 
-    %{connection | metrics: metrics}
+  defp add_metrics([], metrics), do: metrics
+
+  defp add_metrics([{key, value} | rest], metrics) do
+    add_metrics(rest, Map.put(metrics, key, Map.get(metrics, key, 0) + value))
   end
 
   def handle_close(socket, connection), do: do_error(1006, :closed, socket, connection)
@@ -447,21 +447,56 @@ defmodule Bandit.WebSocket.Connection do
     {:error, {:shutdown, reason}, connection}
   end
 
+  defp do_deflate([], _socket, connection), do: {:continue, connection}
+  defp do_deflate([msg], socket, connection), do: do_deflate(msg, socket, connection)
+
   defp do_deflate(msgs, socket, connection) when is_list(msgs) do
-    Enum.reduce(msgs, {:continue, connection}, fn
-      msg, {:continue, connection} -> do_deflate(msg, socket, connection)
-      _msg, other -> other
-    end)
+    case deflate_frames(msgs, connection.compress, []) do
+      {:ok, rev_frames, compress} ->
+        metrics =
+          socket
+          |> Socket.send_frames(:lists.reverse(rev_frames))
+          |> add_metrics(connection.metrics)
+
+        {:continue, %{connection | metrics: metrics, compress: compress}}
+
+      {:error, reason, rev_frames, compress} ->
+        metrics =
+          if rev_frames != [] do
+            socket
+            |> Socket.send_frames(:lists.reverse(rev_frames))
+            |> add_metrics(connection.metrics)
+          else
+            connection.metrics
+          end
+
+        do_error(
+          1007,
+          "Deflation error: #{inspect(reason)}",
+          socket,
+          %{connection | metrics: metrics, compress: compress}
+        )
+    end
+  end
+
+  defp do_deflate({opcode, _data} = msg, socket, %{compress: nil} = connection)
+       when opcode in [:text, :binary] do
+    connection =
+      Socket.send_frame(socket, msg, false)
+      |> do_send_metrics(connection)
+
+    {:continue, connection}
   end
 
   defp do_deflate({opcode, data} = msg, socket, connection) when opcode in [:text, :binary] do
     case PerMessageDeflate.deflate(data, connection.compress) do
       {:ok, data, compress} ->
-        connection =
-          Socket.send_frame(socket, {opcode, data}, true)
-          |> do_send_metrics(connection)
+        metrics =
+          socket
+          |> Socket.send_frame({opcode, data}, true)
+          |> add_metrics(connection.metrics)
 
-        {:continue, %{connection | compress: compress}}
+        {:continue, %{connection | metrics: metrics, compress: compress}}
 
       {:error, :no_compress} ->
         connection =
@@ -481,6 +516,39 @@ defmodule Bandit.WebSocket.Connection do
       |> do_send_metrics(connection)
 
     {:continue, connection}
+  end
+
+  defp deflate_frames([], compress, rev_frames), do: {:ok, rev_frames, compress}
+
+  defp deflate_frames([nested | rest], compress, rev_frames) when is_list(nested) do
+    case deflate_frames(nested, compress, rev_frames) do
+      {:ok, rev_frames, compress} -> deflate_frames(rest, compress, rev_frames)
+      {:error, _, _, _} = error -> error
+    end
+  end
+
+  defp deflate_frames([{opcode, data} | rest], nil, rev_frames)
+       when opcode in [:text, :binary] do
+    deflate_frames(rest, nil, [{opcode, data, false} | rev_frames])
+  end
+
+  defp deflate_frames([{opcode, data} | rest], compress, rev_frames)
+       when opcode in [:text, :binary] do
+    case PerMessageDeflate.deflate(data, compress) do
+      {:ok, deflated, compress} ->
+        deflate_frames(rest, compress, [{opcode, deflated, true} | rev_frames])
+
+      {:error, :no_compress} ->
+        deflate_frames(rest, compress, [{opcode, data, false} | rev_frames])
+
+      {:error, reason} ->
+        {:error, reason, rev_frames, compress}
+    end
+  end
+
+  defp deflate_frames([{opcode, data} | rest], compress, rev_frames)
+       when opcode in [:ping, :pong] do
+    deflate_frames(rest, compress, [{opcode, data, false} | rev_frames])
   end
 
   defp do_inflate(frame, socket, connection) do
