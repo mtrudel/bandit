@@ -1626,4 +1626,100 @@ defmodule WebSocketWebSockTest do
              }
     end
   end
+
+  describe "multi-frame push" do
+    defmodule MultiFramePushSock do
+      use NoopWebSock
+
+      def handle_in({"mixed", opcode: :text}, state) do
+        frames = [
+          {:text, "hello"},
+          {:text, [" ", "world"]},
+          {:binary, <<1, 2, 3>>},
+          {:ping, "p"},
+          {:pong, "q"}
+        ]
+
+        {:push, frames, state}
+      end
+
+      def handle_in({"empty", opcode: :text}, state) do
+        {:push, [], state}
+      end
+
+      def handle_in({"close", opcode: :text}, state) do
+        {:stop, :normal, state}
+      end
+    end
+
+    test "sends mixed-opcode multi-frame pushes in order with accurate telemetry metrics",
+         context do
+      TelemetryHelpers.attach_all_events(MultiFramePushSock) |> on_exit()
+
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, MultiFramePushSock)
+
+      SimpleWebSocketClient.send_text_frame(client, "empty")
+      SimpleWebSocketClient.send_text_frame(client, "mixed")
+
+      assert {:ok, "hello"} = SimpleWebSocketClient.recv_text_frame(client)
+      assert {:ok, " world"} = SimpleWebSocketClient.recv_text_frame(client)
+      assert {:ok, <<1, 2, 3>>} = SimpleWebSocketClient.recv_binary_frame(client)
+      assert {:ok, "p"} = SimpleWebSocketClient.recv_ping_frame(client)
+      assert {:ok, "q"} = SimpleWebSocketClient.recv_pong_frame(client)
+
+      SimpleWebSocketClient.send_text_frame(client, "close")
+      assert {:ok, <<1000::16>>} = SimpleWebSocketClient.recv_connection_close_frame(client)
+
+      assert_receive {:telemetry, [:bandit, :websocket, :stop], measurements, _metadata}, 500
+
+      assert measurements.send_text_frame_count == 2
+      assert measurements.send_text_frame_bytes == 11
+      assert measurements.send_binary_frame_count == 1
+      assert measurements.send_binary_frame_bytes == 3
+      assert measurements.send_ping_frame_count == 1
+      assert measurements.send_ping_frame_bytes == 1
+      assert measurements.send_pong_frame_count == 1
+      assert measurements.send_pong_frame_bytes == 1
+    end
+
+    test "sends compressed multi-frame pushes in order", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+
+      SimpleWebSocketClient.http1_handshake(client, MultiFramePushSock, [], true)
+
+      SimpleWebSocketClient.send_text_frame(client, "mixed")
+
+      inflate_context = :zlib.open()
+      :zlib.inflateInit(inflate_context, -15)
+
+      assert {:ok, deflated1} = SimpleWebSocketClient.recv_deflated_text_frame(client)
+
+      assert "hello" ==
+               deflated1
+               |> then(&[&1, <<0, 0, 255, 255>>])
+               |> then(&:zlib.inflate(inflate_context, &1))
+               |> IO.iodata_to_binary()
+
+      assert {:ok, deflated2} = SimpleWebSocketClient.recv_deflated_text_frame(client)
+
+      assert " world" ==
+               deflated2
+               |> then(&[&1, <<0, 0, 255, 255>>])
+               |> then(&:zlib.inflate(inflate_context, &1))
+               |> IO.iodata_to_binary()
+
+      assert {:ok, deflated3} = SimpleWebSocketClient.recv_deflated_binary_frame(client)
+
+      assert <<1, 2, 3>> ==
+               deflated3
+               |> then(&[&1, <<0, 0, 255, 255>>])
+               |> then(&:zlib.inflate(inflate_context, &1))
+               |> IO.iodata_to_binary()
+
+      assert {:ok, "p"} = SimpleWebSocketClient.recv_ping_frame(client)
+      assert {:ok, "q"} = SimpleWebSocketClient.recv_pong_frame(client)
+      :zlib.close(inflate_context)
+    end
+  end
 end
