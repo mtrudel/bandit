@@ -237,6 +237,56 @@ defmodule HTTP2ProtocolTest do
       assert SimpleH2Client.recv_goaway_and_close(socket) == {:ok, 0, 0}
     end
 
+    test "a silent client does not cut off an HTTP/2 response stream at read_timeout", context do
+      context = https_server(context, thousand_island_options: [read_timeout: 100])
+      socket = SimpleH2Client.setup_connection(context)
+
+      SimpleH2Client.send_simple_headers(socket, 1, :get, "/streaming_response", context[:port])
+      assert SimpleH2Client.successful_response?(socket, 1, false)
+      assert recv_stream_body(socket, 1) == {:ok, "chunk1chunk2chunk3chunk4"}
+    end
+
+    def streaming_response(conn) do
+      conn = send_chunked(conn, 200)
+
+      Enum.reduce(1..4, conn, fn i, conn ->
+        Process.sleep(60)
+        {:ok, conn} = chunk(conn, "chunk#{i}")
+        conn
+      end)
+    end
+
+    test "an idle HTTP/2 connection with no active streams still times out", context do
+      context = https_server(context, thousand_island_options: [read_timeout: 100])
+      socket = SimpleH2Client.setup_connection(context)
+
+      SimpleH2Client.send_simple_headers(socket, 1, :get, "/body_response", context[:port])
+      assert SimpleH2Client.successful_response?(socket, 1, false)
+      assert SimpleH2Client.recv_body(socket) == {:ok, 1, true, "OK"}
+
+      Process.sleep(110)
+      assert SimpleH2Client.recv_goaway_and_close(socket) == {:ok, 1, 0}
+    end
+
+    defp recv_stream_body(socket, stream_id, acc \\ "") do
+      case SimpleH2Client.recv_frame(socket) do
+        {:ok, :data, flags, ^stream_id, body} ->
+          acc = acc <> body
+
+          if (flags &&& 0x01) == 0x01 do
+            {:ok, acc}
+          else
+            recv_stream_body(socket, stream_id, acc)
+          end
+
+        {:ok, :window_update, _flags, _stream_id, _body} ->
+          recv_stream_body(socket, stream_id, acc)
+
+        other ->
+          other
+      end
+    end
+
     @tag :capture_log
     test "returns a connection error if too many requests are sent", context do
       context = https_server(context, http_2_options: [max_requests: 3])

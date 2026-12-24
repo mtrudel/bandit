@@ -47,7 +47,7 @@ defmodule Bandit.HTTP2.Handler do
     end)
     |> case do
       {:ok, state} ->
-        {:continue, state}
+        continue(state)
 
       {:error, error, stacktrace, state} ->
         rescue_connection_error(error, stacktrace, socket, state)
@@ -201,10 +201,36 @@ defmodule Bandit.HTTP2.Handler do
   end
 
   def handle_info({:EXIT, pid, reason}, {socket, state}) do
+    had_open_streams = streams_open?(state)
     connection = Bandit.HTTP2.Connection.stream_terminated(pid, reason, socket, state.connection)
-    {:noreply, {socket, %{state | connection: connection}}}
+    state = %{state | connection: connection}
+
+    # Stream completion is a local EXIT, so Thousand Island does not re-arm the read timeout.
+    # Restore it once the last open stream has gone away (see continue/1)
+    if had_open_streams and not streams_open?(state) do
+      ThousandIsland.Handler.handle_continuation({:continue, state}, socket)
+    else
+      {:noreply, {socket, state}}
+    end
   rescue
     error -> rescue_error_handle_info(error, __STACKTRACE__, socket, state)
+  end
+
+  # Thousand Island 1.5+ measures read_timeout only by inbound client data. Response bytes sent
+  # from handle_info/handle_call therefore do not keep the connection alive, so suspend the
+  # timeout while any stream is open. Idle connections with no streams still use read_timeout.
+  # The :infinity value is one-shot so that socket.read_timeout is left unchanged for later
+  # idle periods
+  defp continue(state) do
+    if streams_open?(state) do
+      {:continue, state, :infinity}
+    else
+      {:continue, state}
+    end
+  end
+
+  defp streams_open?(state) do
+    Bandit.HTTP2.StreamCollection.open_stream_count(state.connection.streams) > 0
   end
 
   defp rescue_connection_error(error, stacktrace, socket, state) do
