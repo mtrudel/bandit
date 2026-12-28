@@ -5482,21 +5482,83 @@ defmodule HTTP2ProtocolTest do
       assert {:ok, :data, _, 1, "1500"} = recv_until(socket, :data)
     end
 
-    @tag :capture_log
-    test "bounds the WINDOW_UPDATEs queued to a stream which does not read (GHSA-j363-h72p-296m)",
+    test "coalesces WINDOW_UPDATEs queued to a stream which does not read " <>
+           "(GHSA-j363-h72p-296m)",
          context do
       socket = SimpleH2Client.setup_connection(context)
-      SimpleH2Client.send_simple_headers(socket, 1, :post, "/hold_open", context[:port])
 
+      SimpleH2Client.send_simple_headers(
+        socket,
+        1,
+        :post,
+        "/wait_then_count_body",
+        context[:port]
+      )
+      assert_receive {:plug_pid, plug_pid}, 1_000
+
+      # Flood the stream with far more WINDOW_UPDATEs than it could ever be sent
+      # as individual messages; they are coalesced in the connection instead of
+      # filling the stream's mailbox or resetting the stream
       Enum.each(1..1_500, fn _ -> SimpleH2Client.send_window_update(socket, 1, 1) end)
+      SimpleH2Client.send_body(socket, 1, true, "")
 
-      # Only the stream is reset; the connection and its other streams carry on
-      assert {:ok, :rst_stream, 0, 1, <<code::32>>} = recv_until(socket, :rst_stream)
-      assert code == Bandit.HTTP2.Errors.enhance_your_calm()
+      # Once the PING is answered, the connection has handled every frame above
+      SimpleH2Client.send_frame(socket, 6, 0, 0, <<1::64>>)
+      assert {:ok, :ping, 1, 0, <<1::64>>} = recv_until(socket, :ping)
 
-      SimpleH2Client.send_simple_headers(socket, 3, :get, "/small_response", context[:port])
-      assert {:ok, :headers, _, 3, _} = recv_until(socket, :headers)
+      send(plug_pid, :go)
+      assert_receive {:queued, queued}, 1_000
+      assert queued <= 20
+
+      assert {:ok, :headers, _, 1, _} = recv_until(socket, :headers)
+      assert {:ok, :data, _, 1, "0"} = recv_until(socket, :data)
     end
+
+    def send_large_response(conn) do
+      send_resp(conn, 200, String.duplicate("a", 3_000_000))
+    end
+
+    test "does not reset a large response when the client returns credit per DATA frame",
+         context do
+      socket = SimpleH2Client.tls_client(context)
+      SimpleH2Client.exchange_prefaces(socket)
+
+      # Grant enough stream and connection window for the whole response, as
+      # clients such as nghttp2 do, then return credit for every DATA frame
+      SimpleH2Client.exchange_client_settings(socket, <<4::16, 3_000_000::32>>)
+      SimpleH2Client.send_window_update(socket, 0, 3_000_000)
+
+      SimpleH2Client.send_simple_headers(
+        socket,
+        1,
+        :get,
+        "/send_large_response",
+        context[:port]
+      )
+      assert SimpleH2Client.successful_response?(socket, 1, false)
+      assert 3_000_000 == recv_large_body(socket, 0)
+    end
+
+    defp recv_large_body(socket, received) do
+      case SimpleH2Client.recv_frame(socket) do
+        {:ok, :data, flags, 1, body} ->
+          if Bitwise.band(flags, 0x01) == 0x01 do
+            received + byte_size(body)
+          else
+            SimpleH2Client.send_window_update(socket, 0, byte_size(body))
+            SimpleH2Client.send_window_update(socket, 1, byte_size(body))
+            recv_large_body(socket, received + byte_size(body))
+          end
+
+        {:ok, _type, _flags, _stream_id, _body} ->
+          recv_large_body(socket, received)
+
+        other ->
+          SimpleH2Client.unexpected_frame!(other)
+      end
+    end
+
+
 
     @tag :capture_log
     test "limits the rate of SETTINGS frames (GHSA-j363-h72p-296m)", context do
