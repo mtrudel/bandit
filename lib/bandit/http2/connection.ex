@@ -607,7 +607,11 @@ defmodule Bandit.HTTP2.Connection do
           connection = %{
             connection
             | stream_window_update_buffers:
-                Map.put(connection.stream_window_update_buffers, stream_id, {pending, delivered + 1})
+                Map.put(
+                  connection.stream_window_update_buffers,
+                  stream_id,
+                  {pending, delivered + 1}
+                )
           }
 
           deliver_to_stream(
