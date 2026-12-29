@@ -252,10 +252,12 @@ defmodule Bandit.WebSocket.Connection do
   defp handle_control_frame(frame, socket, connection) do
     case frame do
       %Frame.ConnectionClose{} = frame ->
-        # This is a bit of a subtle case, see RFC6455§7.4.1-2
+        # This is a bit of a subtle case, see RFC6455§7.4.1-2. Codes 1012-1014 were
+        # registered after RFC6455, and 3000-4999 are for application/library use
         reply_code =
           case frame.code do
-            code when code in 1000..1003 or code in 1007..1011 or code > 2999 -> 1000
+            nil -> 1000
+            code when code in 1000..1003 or code in 1007..1014 or code in 3000..4999 -> 1000
             _code -> 1002
           end
 
