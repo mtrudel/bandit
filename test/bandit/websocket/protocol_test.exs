@@ -988,6 +988,27 @@ defmodule WebSocketProtocolTest do
       refute Process.alive?(pid)
     end
 
+    test "replies with 1000 to a close frame without a status code", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, ClientSideCloseWebSock)
+      SimpleWebSocketClient.send_connection_close_frame(client, nil)
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1000::16>>}
+    end
+
+    test "replies with 1000 to a close frame with a 1012 status code", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, ClientSideCloseWebSock)
+      SimpleWebSocketClient.send_connection_close_frame(client, 1012)
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1000::16>>}
+    end
+
+    test "replies with 1002 to a close frame with an out-of-range status code", context do
+      client = SimpleWebSocketClient.tcp_client(context)
+      SimpleWebSocketClient.http1_handshake(client, ClientSideCloseWebSock)
+      SimpleWebSocketClient.send_connection_close_frame(client, 5000)
+      assert SimpleWebSocketClient.recv_connection_close_frame(client) == {:ok, <<1002::16>>}
+    end
+
     test "client closes are are processed when interleaved with continuation frames", context do
       client = SimpleWebSocketClient.tcp_client(context)
       SimpleWebSocketClient.http1_handshake(client, ClientSideCloseWebSock)

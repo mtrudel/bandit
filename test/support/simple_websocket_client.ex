@@ -131,6 +131,10 @@ defmodule SimpleWebSocketClient do
     send_frame(client, flags, 0x2, data)
   end
 
+  def send_connection_close_frame(client, nil) do
+    send_frame(client, 0x8, 0x8, <<>>)
+  end
+
   def send_connection_close_frame(client, reason) do
     send_frame(client, 0x8, 0x8, <<reason::16>>)
   end
