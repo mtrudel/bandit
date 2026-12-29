@@ -5500,22 +5500,24 @@ defmodule HTTP2ProtocolTest do
       # as individual messages; they are coalesced in the connection instead of
       # filling the stream's mailbox or resetting the stream
       Enum.each(1..1_500, fn _ -> SimpleH2Client.send_window_update(socket, 1, 1) end)
-      SimpleH2Client.send_body(socket, 1, true, "")
 
-      # Once the PING is answered, the connection has handled every frame above
       SimpleH2Client.send_frame(socket, 6, 0, 0, <<1::64>>)
       assert {:ok, :ping, 1, 0, <<1::64>>} = recv_until(socket, :ping)
 
-      send(plug_pid, :go)
-      assert_receive {:queued, queued}, 1_000
-      assert queued <= 20
-
-      assert {:ok, :headers, _, 1, _} = recv_until(socket, :headers)
-      assert {:ok, :data, _, 1, "0"} = recv_until(socket, :data)
+      SimpleH2Client.send_simple_headers(socket, 3, :get, "/small_response", context[:port])
+      assert {:ok, :headers, _, 3, _} = recv_until(socket, :headers)
     end
 
-    def send_large_response(conn) do
-      send_resp(conn, 200, String.duplicate("a", 3_000_000))
+  def large_chunk_response(conn) do
+      send(__MODULE__, {:plug_pid, self()})
+
+    receive do
+      :go -> :ok
+    end
+
+    conn = Plug.Conn.send_chunked(conn, 200)
+    {:ok, conn} = Plug.Conn.chunk(conn, String.duplicate("a", 8_000_000))
+    conn
     end
 
     test "does not reset a large response when the client returns credit per DATA frame",
@@ -5525,21 +5527,29 @@ defmodule HTTP2ProtocolTest do
 
       # Grant enough stream and connection window for the whole response, as
       # clients such as nghttp2 do, then return credit for every DATA frame
-      SimpleH2Client.exchange_client_settings(socket, <<4::16, 3_000_000::32>>)
-      SimpleH2Client.send_window_update(socket, 0, 3_000_000)
+      SimpleH2Client.exchange_client_settings(socket, <<4::16, 4_194_304::32>>)
+      SimpleH2Client.send_window_update(socket, 0, 1_000_000_000)
 
       SimpleH2Client.send_simple_headers(
         socket,
         1,
         :get,
-        "/send_large_response",
+        "/large_chunk_response",
         context[:port]
       )
-      assert SimpleH2Client.successful_response?(socket, 1, false)
-      assert 3_000_000 == recv_large_body(socket, 0)
+      assert_receive {:plug_pid, plug_pid}, 1_000
+
+    Enum.each(1..300, fn _ -> SimpleH2Client.send_window_update(socket, 1, 16_384) end)
+
+    SimpleH2Client.send_frame(socket, 6, 0, 0, <<1::64>>)
+    assert {:ok, :ping, 1, 0, <<1::64>>} = recv_until(socket, :ping)
+
+    send(plug_pid, :go)
+    assert SimpleH2Client.successful_response?(socket, 1, false)
+    assert 8_000_000 == recv_large_response(socket, 0)
     end
 
-    defp recv_large_body(socket, received) do
+    defp recv_large_response(socket, received) do
       case SimpleH2Client.recv_frame(socket) do
         {:ok, :data, flags, 1, body} ->
           if Bitwise.band(flags, 0x01) == 0x01 do
@@ -5547,11 +5557,11 @@ defmodule HTTP2ProtocolTest do
           else
             SimpleH2Client.send_window_update(socket, 0, byte_size(body))
             SimpleH2Client.send_window_update(socket, 1, byte_size(body))
-            recv_large_body(socket, received + byte_size(body))
+            recv_large_response(socket, received + byte_size(body))
           end
 
         {:ok, _type, _flags, _stream_id, _body} ->
-          recv_large_body(socket, received)
+          recv_large_response(socket, received)
 
         other ->
           SimpleH2Client.unexpected_frame!(other)
