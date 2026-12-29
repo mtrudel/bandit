@@ -29,6 +29,11 @@ defmodule Bandit.HTTP2.Connection do
   # * Once a stream has `@max_unbuffered_stream_messages` messages outstanding, we buffer further
   #   DATA here and send it as one message once the stream catches up. The buffer is a binary, so
   #   it costs about a byte for each byte of DATA, and the stream's receive window bounds it
+  # * Send-window updates are coalesced here once a stream has
+  #   `@max_unbuffered_stream_messages` of them outstanding since it last reported
+  #   consuming messages, so a peer returning credit for every DATA frame of a large
+  #   response cannot fill the stream's mailbox while it is busy sending; the
+  #   accumulated delta is sent as one message once the stream catches up
   # * A stream which reaches `@max_queued_stream_messages` outstanding messages (which only other
   #   frame types can now cause) is reset with ENHANCE_YOUR_CALM
   @max_unbuffered_stream_messages 16
@@ -57,7 +62,8 @@ defmodule Bandit.HTTP2.Connection do
             pending_sends_expire_at: :infinity,
             stream_queued_messages: %{},
             stream_data_buffers: %{},
-            remote_ended_streams: %{},
+            stream_window_update_buffers: %{},
+          remote_ended_streams: %{},
             conn_data: nil,
             telemetry_span: nil,
             plug: nil,
@@ -84,6 +90,9 @@ defmodule Bandit.HTTP2.Connection do
             Bandit.HTTP2.Stream.stream_id() =>
               {binary(), non_neg_integer(),
                nil | :end_stream | {:headers, Plug.Conn.headers(), boolean()}}
+          },
+          stream_window_update_buffers: %{
+            Bandit.HTTP2.Stream.stream_id() => integer()
           },
           remote_ended_streams: %{Bandit.HTTP2.Stream.stream_id() => true},
           conn_data: Bandit.Pipeline.conn_data(),
@@ -180,13 +189,7 @@ defmodule Bandit.HTTP2.Connection do
     if delta != 0 do
       Bandit.HTTP2.StreamCollection.get_streams(connection.streams)
       |> Enum.reduce(connection, fn {stream_id, pid}, connection ->
-        deliver_to_stream(
-          connection,
-          stream_id,
-          pid,
-          &Bandit.HTTP2.Stream.deliver_send_window_update(&1, delta),
-          socket
-        )
+        deliver_window_update(connection, stream_id, pid, delta, socket)
       end)
     else
       connection
@@ -222,7 +225,7 @@ defmodule Bandit.HTTP2.Connection do
     with_stream(
       connection,
       frame.stream_id,
-      &Bandit.HTTP2.Stream.deliver_send_window_update(&1, frame.size_increment),
+      &deliver_window_update(&1, frame.stream_id, &2, frame.size_increment, socket),
       socket
     )
   end
@@ -375,6 +378,8 @@ defmodule Bandit.HTTP2.Connection do
     %{
       connection
       | stream_data_buffers: Map.delete(connection.stream_data_buffers, stream_id),
+        stream_window_update_buffers:
+          Map.delete(connection.stream_window_update_buffers, stream_id),
         remote_ended_streams: Map.delete(connection.remote_ended_streams, stream_id)
     }
     |> put_stream_recv_window(stream_id, :reset)
@@ -531,7 +536,15 @@ defmodule Bandit.HTTP2.Connection do
         connection
         |> with_stream(
           frame.stream_id,
-          &Bandit.HTTP2.Stream.deliver_headers(&1, headers, frame.end_stream),
+          fn connection, pid ->
+          deliver_to_stream(
+            connection,
+            frame.stream_id,
+            pid,
+            &Bandit.HTTP2.Stream.deliver_headers(&1, headers, frame.end_stream),
+            socket
+          )
+        end,
           socket
         )
         |> put_remote_ended(frame)
@@ -581,6 +594,67 @@ defmodule Bandit.HTTP2.Connection do
     end
   end
 
+    # WINDOW_UPDATEs for a stream that is already behind on processing its
+  # mailbox are coalesced: the first such update is delivered, and any
+  # further updates are summed into a per-stream buffer which is flushed
+  # when the stream reports consuming messages (see issue #782). A stream
+  # counts as behind once at least @max_unbuffered_stream_messages messages
+  # are already queued for it.
+  defp deliver_window_update(connection, stream_id, pid, delta, socket) do
+    cond do
+      connection.stream_recv_windows[stream_id] == :reset ->
+        connection
+
+      Map.has_key?(connection.stream_window_update_buffers, stream_id) ->
+        update_in(connection.stream_window_update_buffers[stream_id], &(&1 + delta))
+
+      queued_messages(connection, stream_id) < @max_unbuffered_stream_messages ->
+        deliver_to_stream(
+          connection,
+          stream_id,
+          pid,
+          &Bandit.HTTP2.Stream.deliver_send_window_update(&1, delta),
+          socket
+        )
+
+      true ->
+        # The first update past the threshold is delivered directly (and is
+        # exempt from the queued-message reset check); subsequent updates
+        # are coalesced into the buffer until it is flushed.
+        Bandit.HTTP2.Stream.deliver_send_window_update(pid, delta)
+
+        connection
+        |> update_in([Access.key!(:stream_queued_messages), stream_id], &((&1 || 0) + 1))
+        |> put_in([Access.key!(:stream_window_update_buffers), stream_id], 0)
+    end
+  end
+
+  defp flush_window_update_buffer(connection, stream_id, _socket) do
+    case Map.pop(connection.stream_window_update_buffers, stream_id) do
+      {nil, _buffers} ->
+        connection
+
+      {0, buffers} ->
+        %{connection | stream_window_update_buffers: buffers}
+
+      {delta, buffers} ->
+        connection = %{connection | stream_window_update_buffers: buffers}
+
+        if connection.stream_recv_windows[stream_id] == :reset do
+          connection
+        else
+          case Bandit.HTTP2.StreamCollection.get_pid(connection.streams, stream_id) do
+            pid when is_pid(pid) ->
+              Bandit.HTTP2.Stream.deliver_send_window_update(pid, delta)
+              update_in(connection.stream_queued_messages[stream_id], &((&1 || 0) + 1))
+
+            _other ->
+              connection
+          end
+        end
+    end
+  end
+
   defp queued_messages(connection, stream_id),
     do: Map.get(connection.stream_queued_messages, stream_id, 0)
 
@@ -598,7 +672,8 @@ defmodule Bandit.HTTP2.Connection do
           | stream_queued_messages:
               Map.put(connection.stream_queued_messages, stream_id, max(queued - count, 0))
         }
-        |> flush_data_buffer(stream_id, socket)
+        |> flush_window_update_buffer(stream_id, socket)
+    |> flush_data_buffer(stream_id, socket)
 
       :error ->
         connection
@@ -608,7 +683,7 @@ defmodule Bandit.HTTP2.Connection do
   defp with_stream(connection, stream_id, fun, socket) do
     case Bandit.HTTP2.StreamCollection.get_pid(connection.streams, stream_id) do
       pid when is_pid(pid) ->
-        deliver_to_stream(connection, stream_id, pid, fun, socket)
+        fun.(connection, pid)
 
       :closed ->
         connection
@@ -1033,7 +1108,9 @@ defmodule Bandit.HTTP2.Connection do
             stream_recv_windows: Map.delete(connection.stream_recv_windows, stream_id),
             stream_queued_messages: Map.delete(connection.stream_queued_messages, stream_id),
             stream_data_buffers: Map.delete(connection.stream_data_buffers, stream_id),
-            remote_ended_streams: Map.delete(connection.remote_ended_streams, stream_id)
+        stream_window_update_buffers:
+          Map.delete(connection.stream_window_update_buffers, stream_id),
+        remote_ended_streams: Map.delete(connection.remote_ended_streams, stream_id)
         }
     end
   end
