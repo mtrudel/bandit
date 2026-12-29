@@ -690,7 +690,10 @@ defmodule Bandit.HTTP2.Stream do
     # `Bandit.HTTP2.FlowControl.extend_send_deadline/4`) rather than being reset by every
     # window update, so that a trickle of window updates cannot keep us waiting indefinitely
     defp do_send_data(%@for{state: state} = stream, data, end_stream, deadline)
-         when state in [:open, :remote_closed] do
+      when state in [:open, :remote_closed] do
+    # Report consumption before blocking on the send window, so that any
+    # coalesced window updates are flushed to us (see issue #782).
+    stream = report_consumed(stream)
       stream =
         receive do
           {:bandit, {:send_window_update, delta}} ->
